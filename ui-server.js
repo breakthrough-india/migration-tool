@@ -328,6 +328,16 @@ function pageHtml() {
       const q = searchEl.value.toLowerCase();
       const filtered = items.filter(item => !q ||
         [item.title, item.slug, item.excerpt, item.type].join(' ').toLowerCase().includes(q));
+      
+      // Remove converted items from selection
+      for (const [key] of selected.entries()) {
+        const [type, id] = key.split(':');
+        const item = items.find(i => i.type === type && i.id === Number(id));
+        if (item && isConverted(item)) {
+          selected.delete(key);
+        }
+      }
+      
       countEl.textContent = selected.size + ' selected / ' + filtered.length + ' shown';
       rows.innerHTML = filtered.map(item => {
         const key = item.type + ':' + item.id;
@@ -354,6 +364,19 @@ function pageHtml() {
       if (event.target.disabled) return;
       const key = event.target.dataset.key || event.target.dataset.category;
       if (!key) return;
+      
+      // Find the item to check if it's converted
+      const [type, id] = key.split(':');
+      const item = items.find(i => i.type === type && i.id === Number(id));
+      
+      // Prevent selecting converted items
+      if (item && isConverted(item)) {
+        event.target.checked = false;
+        selected.delete(key);
+        render();
+        return;
+      }
+      
       if (event.target.type === 'checkbox') {
         if (event.target.checked) {
           const categorySelect = rows.querySelector('select[data-category="' + key + '"]');
