@@ -6,11 +6,13 @@ const fs = require("fs-extra");
 const axios = require("axios");
 const { spawn } = require("child_process");
 const config = require("./config.json");
+const ConversionHistory = require("./lib/conversion-history");
 
 const PORT = Number(process.env.PORT || config.ui_port || 5199);
 const API_URL = String(config.wordpress_api_url || "").replace(/\/$/, "");
 const HUGO_ROOT = path.resolve(process.env.HUGO_ROOT || config.hugo_root || "../cms");
 const WORK_DIR = path.resolve(process.env.WORK_DIR || config.work_dir || ".wp-selection-cache");
+const HISTORY_PATH = path.join(__dirname, "conversion-history.json");
 const CONTENT_DIRS = {
   articles: path.join(HUGO_ROOT, "content", "articles"),
   news: path.join(HUGO_ROOT, "content", "news")
@@ -20,6 +22,8 @@ let cache = {
   fetchedAt: null,
   items: []
 };
+
+let history = new ConversionHistory(HISTORY_PATH);
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -39,7 +43,9 @@ const server = http.createServer(async (req, res) => {
       }
       return sendJson(res, {
         fetchedAt: cache.fetchedAt,
-        items: cache.items
+        items: cache.items,
+        history: history.records,
+        historyStats: history.getStats()
       });
     }
 
@@ -55,9 +61,14 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => {
+server.listen(PORT, async () => {
+  await history.load();
   console.log(`WordPress shortlist UI: http://localhost:${PORT}`);
   console.log(`Hugo root: ${HUGO_ROOT}`);
+  const stats = history.getStats();
+  if (stats.total > 0) {
+    console.log(`Conversion history: ${stats.total} items (posts=${stats.byType.post || 0}, pages=${stats.byType.page || 0})`);
+  }
 });
 
 async function fetchAllContent() {
@@ -148,6 +159,10 @@ async function convertSelection(selected) {
     });
   }
 
+  // Reload history to include newly converted items
+  history = new (require("./lib/conversion-history"))(HISTORY_PATH);
+  await history.load();
+
   return { ok: true, results };
 }
 
@@ -227,8 +242,11 @@ function pageHtml() {
     th, td { padding: 10px; border-bottom: 1px solid #eee; text-align: left; vertical-align: top; }
     th { font-size: 12px; text-transform: uppercase; color: #6b7280; background: #fafafa; }
     tr.selected { background: #f0f7ff; }
+    tr.converted { background: #f0fdf4; opacity: 0.85; }
+    tr.converted.selected { background: #dbeafe; }
     .title { font-weight: 650; }
     .meta { color: #6b7280; font-size: 12px; margin-top: 3px; }
+    .converted-badge { display: inline-block; background: #22c55e; color: white; font-size: 10px; padding: 2px 6px; border-radius: 3px; margin-left: 6px; font-weight: 600; }
     .excerpt { color: #4b5563; font-size: 13px; max-width: 680px; }
     .status { margin-left: auto; color: #4b5563; font-size: 13px; }
     select { padding: 6px; border-radius: 6px; border: 1px solid #ccc; }
@@ -237,7 +255,10 @@ function pageHtml() {
 <body>
   <header>
     <strong>WordPress Shortlist</strong>
-    <span id="status" class="status">Loading...</span>
+    <div style="flex: 1; display: flex; gap: 20px; align-items: center; font-size: 12px;">
+      <span id="conversionStats" style="color: #6b7280;"></span>
+      <span id="status" class="status">Loading...</span>
+    </div>
   </header>
   <main>
     <div class="toolbar">
@@ -261,11 +282,14 @@ function pageHtml() {
   </main>
   <script>
     let items = [];
+    let history = [];
+    let historyStats = {};
     const selected = new Map();
     const rows = document.getElementById('rows');
     const statusEl = document.getElementById('status');
     const countEl = document.getElementById('count');
     const searchEl = document.getElementById('search');
+    const statsEl = document.getElementById('conversionStats');
 
     async function load(refresh = false) {
       statusEl.textContent = 'Fetching WordPress content...';
@@ -273,8 +297,28 @@ function pageHtml() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to fetch content');
       items = data.items || [];
+      history = data.history || [];
+      historyStats = data.historyStats || {};
       statusEl.textContent = 'Fetched ' + items.length + ' items';
+      updateStats();
       render();
+    }
+
+    function updateStats() {
+      if (historyStats.total) {
+        statsEl.textContent = 'History: ' + historyStats.total + ' converted (posts=' + (historyStats.byType.post || 0) + ', pages=' + (historyStats.byType.page || 0) + ')';
+      } else {
+        statsEl.textContent = '';
+      }
+    }
+
+    function isConverted(item) {
+      return history.some(record => record.id === item.id && record.type === item.type);
+    }
+
+    function getConvertedDate(item) {
+      const record = history.find(r => r.id === item.id && r.type === item.type);
+      return record ? new Date(record.convertedAt).toLocaleDateString() : '';
     }
 
     function render() {
@@ -285,9 +329,12 @@ function pageHtml() {
       rows.innerHTML = filtered.map(item => {
         const key = item.type + ':' + item.id;
         const current = selected.get(key) || { category: item.type === 'page' ? 'articles' : 'news' };
-        return '<tr class="' + (selected.has(key) ? 'selected' : '') + '">' +
+        const converted = isConverted(item);
+        const convertedDate = getConvertedDate(item);
+        const classes = [selected.has(key) ? 'selected' : '', converted ? 'converted' : ''].filter(Boolean).join(' ');
+        return '<tr class="' + classes + '">' +
           '<td><input type="checkbox" data-key="' + key + '" ' + (selected.has(key) ? 'checked' : '') + '></td>' +
-          '<td><div class="title">' + escapeHtml(item.title) + '</div>' +
+          '<td><div class="title">' + escapeHtml(item.title) + (converted ? '<span class="converted-badge">Converted ' + convertedDate + '</span>' : '') + '</div>' +
           '<div class="meta">' + escapeHtml(item.slug || '') + ' · ' + escapeHtml(item.date || '') + '</div>' +
           '<div class="excerpt">' + escapeHtml(item.excerpt || '') + '</div></td>' +
           '<td>' + escapeHtml(item.type) + '</td>' +

@@ -10,6 +10,7 @@ const { buildFrontmatter } = require("./lib/frontmatter-generator");
 const { detectLanguage, getLanguageFormatting } = require("./lib/language");
 const { createImageUploader } = require("./lib/image-uploader");
 const { writeBundle } = require("./lib/bundle-writer");
+const ConversionHistory = require("./lib/conversion-history");
 
 const logger = {
   info: (message) => console.log(`[info] ${message}`),
@@ -33,17 +34,20 @@ async function main() {
   const inputPath = path.resolve(runtimeConfig.input_json);
   const outputBase = path.resolve(runtimeConfig.output_base);
   runtimeConfig.output_base = outputBase;
+  const hugoSection = path.basename(outputBase);  // Extract section name (e.g., 'articles' or 'news')
 
   logger.info(`Reading WordPress content from ${inputPath}`);
   const items = await readContentItems(inputPath);
   const contentSummary = summarizeContentTypes(items);
   const api = new WordPressApi(runtimeConfig, logger);
   const imageUploader = createImageUploader(runtimeConfig, logger);
+  const history = await new ConversionHistory(path.join(outputBase, "..", "conversion-history.json")).load();
   const report = {
     total: items.length,
     contentTypes: contentSummary,
     successful: [],
     failed: [],
+    skipped: [],
     warnings: []
   };
 
@@ -52,6 +56,13 @@ async function main() {
   for (const item of items) {
     const contentType = getContentType(item);
     const label = item.slug || `${contentType}-${item.id || "unknown"}`;
+
+    if (history.isConverted(item.id, contentType)) {
+      const record = history.getRecord(item.id, contentType);
+      report.skipped.push(`${label}: already converted on ${new Date(record.convertedAt).toLocaleDateString()}`);
+      logger.info(`Skipped ${label} (already converted)`);
+      continue;
+    }
 
     try {
       validateContentItem(item);
@@ -87,6 +98,7 @@ async function main() {
 
       const result = await writeBundle(item, frontmatter, markdown, runtimeConfig);
       report.successful.push(result.slug);
+      history.addRecord(item.id, contentType, result.slug, hugoSection, result.filePath);
       logger.info(`Wrote ${result.filePath}`);
     } catch (error) {
       report.failed.push(`${label}: ${error.message}`);
@@ -94,6 +106,7 @@ async function main() {
     }
   }
 
+  await history.save();
   await writeReport(report, outputBase);
   printSummary(report, outputBase);
 
@@ -232,10 +245,14 @@ async function writeReport(report, outputBase) {
     `Total items: ${report.total}`,
     `Content types: ${formatContentTypes(report.contentTypes)}`,
     `Successful: ${report.successful.length}`,
+    `Skipped: ${report.skipped.length}`,
     `Failed: ${report.failed.length}`,
     "",
     "Passed:",
     ...formatList(report.successful),
+    "",
+    "Skipped:",
+    ...formatList(report.skipped),
     "",
     "Failed:",
     ...formatList(report.failed),
@@ -261,7 +278,7 @@ function formatContentTypes(contentTypes) {
 }
 
 function printSummary(report, outputBase) {
-  logger.info(`Conversion complete: ${report.successful.length}/${report.total} items written`);
+  logger.info(`Conversion complete: ${report.successful.length}/${report.total} items written, ${report.skipped.length} skipped`);
   logger.info(`Report: ${path.join(outputBase, "conversion-report.txt")}`);
 }
 
