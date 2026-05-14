@@ -5,7 +5,7 @@
   "main": "converter.js",
   "scripts": {
     "convert": "node converter.js",
-    "test": "node converter.js ./10posts.json ./output"
+    "ui": "node ui-server.js"
   },
   "keywords": [],
   "author": "",

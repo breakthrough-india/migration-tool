@@ -7,6 +7,8 @@ const config = require("./config.json");
 const WordPressApi = require("./lib/wordpress-api");
 const { buildMarkdown } = require("./lib/markdown-builder");
 const { buildFrontmatter } = require("./lib/frontmatter-generator");
+const { detectLanguage, getLanguageFormatting } = require("./lib/language");
+const { createImageUploader } = require("./lib/image-uploader");
 const { writeBundle } = require("./lib/bundle-writer");
 
 const logger = {
@@ -16,21 +18,30 @@ const logger = {
 };
 
 async function main() {
+  if (!process.argv[2] || !process.argv[3]) {
+    logger.error('Usage: node converter.js <input.json> <output-directory>');
+    process.exitCode = 1;
+    process.exit(1);
+  }
+
   const runtimeConfig = {
     ...config,
-    input_json: process.argv[2] || config.input_json,
-    output_base: process.argv[3] || config.output_base
+    input_json: process.argv[2],
+    output_base: process.argv[3]
   };
 
   const inputPath = path.resolve(runtimeConfig.input_json);
   const outputBase = path.resolve(runtimeConfig.output_base);
   runtimeConfig.output_base = outputBase;
 
-  logger.info(`Reading posts from ${inputPath}`);
-  const posts = await readPosts(inputPath);
+  logger.info(`Reading WordPress content from ${inputPath}`);
+  const items = await readContentItems(inputPath);
+  const contentSummary = summarizeContentTypes(items);
   const api = new WordPressApi(runtimeConfig, logger);
+  const imageUploader = createImageUploader(runtimeConfig, logger);
   const report = {
-    total: posts.length,
+    total: items.length,
+    contentTypes: contentSummary,
     successful: [],
     failed: [],
     warnings: []
@@ -38,26 +49,43 @@ async function main() {
 
   await fs.ensureDir(outputBase);
 
-  for (const post of posts) {
-    const label = post.slug || `post-${post.id || "unknown"}`;
+  for (const item of items) {
+    const contentType = getContentType(item);
+    const label = item.slug || `${contentType}-${item.id || "unknown"}`;
 
     try {
-      validatePost(post);
+      validateContentItem(item);
 
-      let imageUrl = extractYoastImage(post);
-      if (!imageUrl && post.featured_media) {
-        imageUrl = await api.getImageUrl(post.featured_media);
+      let imageUrl = extractYoastImage(item);
+      if (!imageUrl && item.featured_media) {
+        imageUrl = await api.getImageUrl(item.featured_media);
       }
 
       if (!imageUrl) {
         report.warnings.push(`${label}: no featured image URL available`);
       }
 
-      const markdown = buildMarkdown(post.content && post.content.rendered);
-      const frontmatter = buildFrontmatter(post, imageUrl, runtimeConfig);
+      imageUrl = await uploadImageUrl(imageUploader, imageUrl, label, report);
+      const contentHtml = await uploadContentImages(
+        item.content && item.content.rendered,
+        imageUploader,
+        label,
+        report
+      );
+
+      const language = detectLanguage(item);
+      const languageFormatting = getLanguageFormatting(language, runtimeConfig);
+      const markdown = applyLanguageFormatting(
+        buildMarkdown(contentHtml),
+        languageFormatting
+      );
+      const frontmatter = buildFrontmatter(item, imageUrl, runtimeConfig, {
+        language,
+        languageFormatting
+      });
       validateOutput(frontmatter, markdown, imageUrl);
 
-      const result = await writeBundle(post, frontmatter, markdown, runtimeConfig);
+      const result = await writeBundle(item, frontmatter, markdown, runtimeConfig);
       report.successful.push(result.slug);
       logger.info(`Wrote ${result.filePath}`);
     } catch (error) {
@@ -74,25 +102,42 @@ async function main() {
   }
 }
 
-async function readPosts(inputPath) {
+async function readContentItems(inputPath) {
   const raw = await fs.readFile(inputPath, "utf8");
-  const posts = JSON.parse(raw);
+  const items = JSON.parse(raw);
 
-  if (!Array.isArray(posts)) {
-    throw new Error("Input JSON must be an array of WordPress posts");
+  if (!Array.isArray(items)) {
+    throw new Error("Input JSON must be an array of WordPress posts or pages");
   }
 
-  return posts;
+  return items;
 }
 
-function validatePost(post) {
-  if (!post || typeof post !== "object") {
-    throw new Error("Invalid post object");
+function validateContentItem(item) {
+  if (!item || typeof item !== "object") {
+    throw new Error("Invalid WordPress content object");
   }
 
-  if (!post.content || typeof post.content.rendered !== "string") {
+  const contentType = getContentType(item);
+  if (!["post", "page"].includes(contentType)) {
+    throw new Error(`Unsupported WordPress content type: ${contentType}`);
+  }
+
+  if (!item.content || typeof item.content.rendered !== "string") {
     throw new Error("Missing content.rendered");
   }
+}
+
+function getContentType(item) {
+  return item && item.type ? String(item.type).toLowerCase() : "post";
+}
+
+function summarizeContentTypes(items) {
+  return items.reduce((summary, item) => {
+    const contentType = getContentType(item);
+    summary[contentType] = (summary[contentType] || 0) + 1;
+    return summary;
+  }, {});
 }
 
 function extractYoastImage(post) {
@@ -102,6 +147,61 @@ function extractYoastImage(post) {
   }
 
   return null;
+}
+
+async function uploadImageUrl(imageUploader, imageUrl, label, report) {
+  if (!imageUrl) {
+    return imageUrl;
+  }
+
+  try {
+    return await imageUploader.uploadUrl(imageUrl, label);
+  } catch (error) {
+    report.warnings.push(`${label}: failed to upload featured image: ${error.message}`);
+    return imageUrl;
+  }
+}
+
+async function uploadContentImages(html, imageUploader, label, report) {
+  const sourceHtml = String(html || "");
+  const imageUrls = extractImageUrls(sourceHtml);
+
+  if (imageUrls.length === 0) {
+    return sourceHtml;
+  }
+
+  const replacements = new Map();
+  for (const imageUrl of imageUrls) {
+    try {
+      replacements.set(imageUrl, await imageUploader.uploadUrl(imageUrl, label));
+    } catch (error) {
+      report.warnings.push(`${label}: failed to upload content image ${imageUrl}: ${error.message}`);
+      replacements.set(imageUrl, imageUrl);
+    }
+  }
+
+  return replaceImageUrls(sourceHtml, replacements);
+}
+
+function extractImageUrls(html) {
+  const urls = new Set();
+  const imageSourcePattern = /<img\b[^>]*\bsrc=(["'])(.*?)\1/gi;
+  let match;
+
+  while ((match = imageSourcePattern.exec(html)) !== null) {
+    if (match[2]) {
+      urls.add(match[2]);
+    }
+  }
+
+  return Array.from(urls);
+}
+
+function replaceImageUrls(html, replacements) {
+  return String(html || "").replace(/(<img\b[^>]*\bsrc=)(["'])(.*?)\2/gi, (match, prefix, quote, src) => {
+    const replacement = replacements.get(src);
+    return replacement ? `${prefix}${quote}${replacement}${quote}` : match;
+  });
 }
 
 function validateOutput(frontmatter, markdown, imageUrl) {
@@ -117,11 +217,20 @@ function validateOutput(frontmatter, markdown, imageUrl) {
   }
 }
 
+function applyLanguageFormatting(markdown, languageFormatting) {
+  if (!languageFormatting || !languageFormatting.styleBlock) {
+    return markdown;
+  }
+
+  return `${languageFormatting.styleBlock}\n\n${markdown}`;
+}
+
 async function writeReport(report, outputBase) {
   const lines = [
     "Conversion Report",
     "=================",
-    `Total posts: ${report.total}`,
+    `Total items: ${report.total}`,
+    `Content types: ${formatContentTypes(report.contentTypes)}`,
     `Successful: ${report.successful.length}`,
     `Failed: ${report.failed.length}`,
     "",
@@ -142,8 +251,17 @@ function formatList(items) {
   return items.length > 0 ? items.map((item) => `- ${item}`) : ["- None"];
 }
 
+function formatContentTypes(contentTypes) {
+  const entries = Object.entries(contentTypes || {});
+  if (entries.length === 0) {
+    return "none";
+  }
+
+  return entries.map(([type, count]) => `${type}=${count}`).join(", ");
+}
+
 function printSummary(report, outputBase) {
-  logger.info(`Conversion complete: ${report.successful.length}/${report.total} posts written`);
+  logger.info(`Conversion complete: ${report.successful.length}/${report.total} items written`);
   logger.info(`Report: ${path.join(outputBase, "conversion-report.txt")}`);
 }
 
