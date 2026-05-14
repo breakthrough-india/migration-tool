@@ -242,8 +242,14 @@ function pageHtml() {
     th, td { padding: 10px; border-bottom: 1px solid #eee; text-align: left; vertical-align: top; }
     th { font-size: 12px; text-transform: uppercase; color: #6b7280; background: #fafafa; }
     tr.selected { background: #f0f7ff; }
+    tr.converted { background: #f0fdf4; color: #9ca3af; }
+    tr.converted input[type="checkbox"] { opacity: 0.5; cursor: not-allowed; }
+    tr.converted select { opacity: 0.5; cursor: not-allowed; }
+    input[type="checkbox"]:disabled { cursor: not-allowed; }
+    select:disabled { cursor: not-allowed; }
     .title { font-weight: 650; }
     .meta { color: #6b7280; font-size: 12px; margin-top: 3px; }
+    .converted-badge { display: inline-block; background: #22c55e; color: white; font-size: 10px; padding: 2px 6px; border-radius: 3px; margin-left: 6px; font-weight: 600; }
     .excerpt { color: #4b5563; font-size: 13px; max-width: 680px; }
     .status { margin-left: auto; color: #4b5563; font-size: 13px; }
     select { padding: 6px; border-radius: 6px; border: 1px solid #ccc; }
@@ -320,24 +326,22 @@ function pageHtml() {
 
     function render() {
       const q = searchEl.value.toLowerCase();
-      const filtered = items.filter(item => {
-        // Filter out converted items
-        if (isConverted(item)) return false;
-        // Filter by search query
-        return !q || [item.title, item.slug, item.excerpt, item.type].join(' ').toLowerCase().includes(q);
-      });
-      
+      const filtered = items.filter(item => !q ||
+        [item.title, item.slug, item.excerpt, item.type].join(' ').toLowerCase().includes(q));
       countEl.textContent = selected.size + ' selected / ' + filtered.length + ' shown';
       rows.innerHTML = filtered.map(item => {
         const key = item.type + ':' + item.id;
         const current = selected.get(key) || { category: item.type === 'page' ? 'articles' : 'news' };
-        return '<tr class="' + (selected.has(key) ? 'selected' : '') + '">' +
-          '<td><input type="checkbox" data-key="' + key + '" ' + (selected.has(key) ? 'checked' : '') + '></td>' +
-          '<td><div class="title">' + escapeHtml(item.title) + '</div>' +
+        const converted = isConverted(item);
+        const convertedDate = getConvertedDate(item);
+        const classes = [selected.has(key) ? 'selected' : '', converted ? 'converted' : ''].filter(Boolean).join(' ');
+        return '<tr class="' + classes + '">' +
+          '<td><input type="checkbox" data-key="' + key + '" ' + (selected.has(key) ? 'checked' : '') + (converted ? ' disabled title="Already converted"' : '') + '></td>' +
+          '<td><div class="title">' + escapeHtml(item.title) + (converted ? '<span class="converted-badge">Converted ' + convertedDate + '</span>' : '') + '</div>' +
           '<div class="meta">' + escapeHtml(item.slug || '') + ' · ' + escapeHtml(item.date || '') + '</div>' +
           '<div class="excerpt">' + escapeHtml(item.excerpt || '') + '</div></td>' +
           '<td>' + escapeHtml(item.type) + '</td>' +
-          '<td><select data-category="' + key + '">' +
+          '<td><select data-category="' + key + '" ' + (converted ? 'disabled title="Already converted"' : '') + '>' +
           '<option value="articles" ' + (current.category === 'articles' ? 'selected' : '') + '>articles</option>' +
           '<option value="news" ' + (current.category === 'news' ? 'selected' : '') + '>news</option>' +
           '</select></td>' +
@@ -350,11 +354,12 @@ function pageHtml() {
       if (event.target.disabled) return;
       const key = event.target.dataset.key || event.target.dataset.category;
       if (!key) return;
-      
-      // Find the item to check if it's converted
-      const [type, id] = key.split(':');
-      const key = event.target.dataset.key || event.target.dataset.category;
-      if (!key) return;  else selected.delete(key);
+      if (event.target.type === 'checkbox') {
+        if (event.target.checked) {
+          const categorySelect = rows.querySelector('select[data-category="' + key + '"]');
+          selected.set(key, selected.get(key) || { category: categorySelect ? categorySelect.value : 'news' });
+        }
+        else selected.delete(key);
       } else {
         selected.set(key, { category: event.target.value });
       }
